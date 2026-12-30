@@ -17,20 +17,14 @@ typedef void* SEL;
 typedef void* CFStringRef;
 typedef void* CFAllocatorRef;
 typedef void* dispatch_queue_t;
-typedef uint32_t mach_port_t;
-typedef uintptr_t vm_address_t;
-typedef uintptr_t vm_size_t;
-typedef int vm_prot_t;
-typedef int kern_return_t;
 
 typedef Class (*objc_getClass_t)(const char* name);
 typedef SEL (*sel_registerName_t)(const char* str);
 typedef CFStringRef (*CFStringCreateWithCString_t)(CFAllocatorRef alloc, const char* cStr, uint32_t encoding);
 typedef void (*dispatch_after_f_t)(uint64_t when, dispatch_queue_t queue, void* context, void (*work)(void*));
 typedef uint64_t (*dispatch_time_t_fn)(uint64_t when, int64_t delta);
-typedef kern_return_t (*vm_protect_t)(mach_port_t target_task, vm_address_t address, vm_size_t size, int set_maximum, vm_prot_t new_protection);
-typedef void (*sys_icache_invalidate_t)(void* start, size_t len);
 typedef void (*connect_msgSend_t)(id, SEL, id, CFStringRef, CFStringRef, id, id);
+typedef void (*MSHookFunction_t)(void* symbol, void* replace, void** result);
 
 struct BlockDescriptor {
     unsigned long reserved;
@@ -58,31 +52,11 @@ static struct GlobalBlock kNoopBlock = {
 };
 
 static id g_manager = NULL;
-static bool g_patched_mac = false;
+static bool g_hooked_mac = false;
+static void* orig_GetMacAddress = NULL;
 
-static void patch_get_mac_address(void* rtld, uint8_t* fbase) {
-    if (g_patched_mac || !fbase) return;
-
-    mach_port_t* p_task_self = (mach_port_t*)dlsym(rtld, "mach_task_self_");
-    vm_protect_t p_vm_protect = (vm_protect_t)dlsym(rtld, "vm_protect");
-    sys_icache_invalidate_t p_icache = (sys_icache_invalidate_t)dlsym(rtld, "sys_icache_invalidate");
-
-    if (!p_task_self || !p_vm_protect) return;
-
-    uint32_t* fn = (uint32_t*)(fbase + 0xc82ae4);
-    uintptr_t page_size = (uintptr_t)sysconf(_SC_PAGESIZE);
-    vm_address_t page_start = ((vm_address_t)fn) & ~(page_size - 1);
-
-    if (p_vm_protect(*p_task_self, page_start, page_size, 0, 0x13) == 0) {
-        fn[0] = 0x9104e000;
-        fn[1] = 0xd65f03c0;
-        fn[2] = 0xd503201f;
-        if (p_icache) {
-            p_icache(fn, 12);
-        }
-        p_vm_protect(*p_task_self, page_start, page_size, 0, 0x5);
-        g_patched_mac = true;
-    }
+static const void* hooked_GetMacAddress(const void* this_ptr) {
+    return (const uint8_t*)this_ptr + 0x138;
 }
 
 static bool auto_discover_host(uint16_t port, char* out_ip, size_t out_len) {
@@ -167,7 +141,16 @@ static void attempt_connect(void* ctx) {
         if (sym && dladdr(sym, &info) && info.dli_fbase) {
             uint8_t* fbase = (uint8_t*)info.dli_fbase;
             *(fbase + 0x1162780) = 1;
-            patch_get_mac_address(rtld, fbase);
+        }
+
+        if (!g_hooked_mac) {
+            void* mac_fn = dlsym(citra, "_ZNK7Network10RoomMember13GetMacAddressEv");
+            void* sub = dlopen("@rpath/CydiaSubstrate.framework/CydiaSubstrate", RTLD_NOLOAD);
+            MSHookFunction_t p_MSHookFunction = (MSHookFunction_t)dlsym(sub ? sub : rtld, "MSHookFunction");
+            if (mac_fn && p_MSHookFunction) {
+                p_MSHookFunction(mac_fn, (void*)hooked_GetMacAddress, &orig_GetMacAddress);
+                g_hooked_mac = true;
+            }
         }
     }
 
@@ -241,14 +224,16 @@ static void attempt_connect(void* ctx) {
                 id room = ((id (*)(id, SEL, CFStringRef, CFStringRef, CFStringRef, CFStringRef, uint16_t, bool, int64_t, int64_t))p_objc_msgSend)(
                     roomAlloc, initRoomSel, name, details, ip, game, port, false, (int64_t)4, (int64_t)1
                 );
-CFStringRef user = p_CFStringCreateWithCString(NULL, username, kCFStringEncodingUTF8);
-CFStringRef pass = p_CFStringCreateWithCString(NULL, "", kCFStringEncodingUTF8);
-SEL connectSel = p_sel_registerName("connect:withUsername:andPassword:withErrorChange:withStateChange:");
-connect_msgSend_t fn_connect = (connect_msgSend_t)p_objc_msgSend;
-fn_connect(g_manager, connectSel, room, user, pass, (id)&kNoopBlock, (id)&kNoopBlock);
-}
-}
-}
+
+                CFStringRef user = p_CFStringCreateWithCString(NULL, username, kCFStringEncodingUTF8);
+                CFStringRef pass = p_CFStringCreateWithCString(NULL, "", kCFStringEncodingUTF8);
+
+                SEL connectSel = p_sel_registerName("connect:withUsername:andPassword:withErrorChange:withStateChange:");
+                connect_msgSend_t fn_connect = (connect_msgSend_t)p_objc_msgSend;
+                fn_connect(g_manager, connectSel, room, user, pass, (id)&kNoopBlock, (id)&kNoopBlock);
+            }
+        }
+    }
 if (p_dispatch_after_f && p_dispatch_time && main_q) {
 p_dispatch_after_f(p_dispatch_time(0, 3000000000LL), main_q, NULL, attempt_connect);
 }
